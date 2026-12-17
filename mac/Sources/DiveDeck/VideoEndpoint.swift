@@ -6,9 +6,11 @@ import FoundationNetworking
 struct ObservationError: LocalizedError {
     let errorDescription: String?
     let retryablePlanFailure: Bool
-    init(_ message: String, retryable: Bool = false) {
+    let timedOut: Bool
+    init(_ message: String, retryable: Bool = false, timedOut: Bool = false) {
         errorDescription = message
         retryablePlanFailure = retryable
+        self.timedOut = timedOut
     }
 }
 
@@ -272,9 +274,13 @@ struct VideoEndpoint: Sendable {
                     progress: TaskUpdate.Progress? = nil, followingUpdates: [String] = [],
                     session: URLSession) async throws -> TaskUpdate {
         if speech && TaskPlan.isReportedSpeech(phrase) { return TaskUpdate(intent: .ignore) }
+        struct NumberedStep: Encodable {
+            let step: Int
+            let title: String
+        }
         struct Input: Encodable {
             let activeRequest: String
-            let plannedSteps: [String]
+            let plannedSteps: [NumberedStep]
             let currentStep: Int
             let verifiedSteps: [Int]
             let editableDraftSteps: [Int]
@@ -284,7 +290,8 @@ struct VideoEndpoint: Sendable {
             let typedUpdate: String?
             let partialSpeech: Bool
         }
-        let input = Input(activeRequest: goal, plannedSteps: steps, currentStep: currentStep,
+        let numbered = steps.enumerated().map { NumberedStep(step: $0.offset + 1, title: $0.element) }
+        let input = Input(activeRequest: goal, plannedSteps: numbered, currentStep: currentStep,
                           verifiedSteps: verified, editableDraftSteps: editableDraftSteps, progress: progress,
                           followingUpdates: followingUpdates.isEmpty ? nil : followingUpdates,
                           newSpeech: speech ? phrase : nil,
@@ -293,21 +300,38 @@ struct VideoEndpoint: Sendable {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let json = String(decoding: try encoder.encode(input), as: UTF8.self)
         guard !containsKey(json) else { throw ObservationError("The request contains the API key. Nothing sent.") }
+        var checkedRemovals: Set<Int>?
         for (attempt, fast) in [supportsFastPlanning, false].enumerated() {
             try Task.checkCancellation()
             do {
-                let retry = attempt == 0 ? "" : """
+                var retry = attempt == 0 ? "" : """
 
                 The previous edit was unusable. Return only valid JSON. Original IDs are 1...\(steps.count).
                 Keep verified IDs \(verified). Include every retained ID exactly once in order or omit
                 order for a simple edit. Only explicitly removed IDs may be missing. Give each new
                 ID a title and check in changes. Do not include any field values from the desktop.
                 """
+                if let checkedRemovals {
+                    retry += "\nCheck the scope again. The independent check found cancelled IDs \(checkedRemovals.sorted())."
+                }
                 let text = try await chat([["type": "text", "text": json]], media: .plan,
                                           session: session, fast: fast, instructions: TaskUpdate.instructions + retry)
                 if let update = TaskUpdate.parse(text, count: steps.count, verified: verified), !containsKey(text),
                    (update.rewriteStep ?? 0) == 0 || editableDraftSteps.contains(update.rewriteStep ?? 0),
                    speech || update.intent != .ignore {
+                    // For a broad deletion, check the original instruction independently,
+                    // without priming the check with the proposed list of deletions.
+                    let removed = Set(update.removeSteps ?? [])
+                    if removed.count > 1, checkedRemovals == nil {
+                        struct Cancellations: Decodable { let removeSteps: [Int] }
+                        let answer = try await chat([["type": "text", "text": json]], media: .plan, session: session,
+                                                    fast: supportsFastPlanning, instructions: TaskUpdate.checkRemovals)
+                        guard let check = try? JSONDecoder().decode(Cancellations.self, from: Data(answer.utf8)),
+                              check.removeSteps.allSatisfy({ $0 > 0 && $0 <= steps.count && !verified.contains($0) })
+                        else { continue }
+                        checkedRemovals = Set(check.removeSteps)
+                    }
+                    if let checkedRemovals, update.intent != .revise || removed != checkedRemovals { continue }
                     return update
                 }
             } catch let error as ObservationError where fast && error.retryablePlanFailure {
@@ -725,16 +749,29 @@ struct VideoEndpoint: Sendable {
         evidence is missing. A visible mismatch outweighs any claim of success. Do not suggest actions.
         """
         var last = TaskReview(status: .uncertain)
-        for fast in supportsFastPlanning ? [true, false] : [false] {
-            let text = try await chat(parts, media: .plan, session: session, fast: fast, instructions: instructions)
+        var retryingTimeout = false
+        for attempt in 0..<2 {
+            let fast = supportsFastPlanning && (attempt == 0 || retryingTimeout)
+            let text: String
+            do {
+                let retry = retryingTimeout ? "\nReturn just verifiedSteps, missingSteps and status. Omit the evidence prose." : ""
+                text = try await chat(parts, media: .plan, session: session, fast: fast, instructions: instructions + retry)
+            } catch let error as ObservationError where error.timedOut && attempt == 0 {
+                try Task.checkCancellation()
+                retryingTimeout = true
+                await onPlanRetry?("Result check timed out. Checking the same evidence once more without repeating any action.")
+                continue
+            }
             let review = TaskReview.parse(text, count: steps.count)
             if review.status == .verified, let checklist, steps.count > 1,
                checklist.completed < steps.count, review.verified.count != steps.count {
                 // A generic "verified" cannot close several unchecked milestones.
-                continue
+                if fast { continue }
+                break
             }
             if review.status != .uncertain { return review }
             if !review.verified.isEmpty { last = review }
+            if !fast { break }
         }
         return last
     }
@@ -819,7 +856,7 @@ struct VideoEndpoint: Sendable {
             (data, response) = try await session.data(for: request, delegate: NoModelRedirects())
         } catch {
             try Task.checkCancellation()
-            if (error as? URLError)?.code == .timedOut { throw ObservationError("Model request timed out.") }
+            if (error as? URLError)?.code == .timedOut { throw ObservationError("Model request timed out.", timedOut: true) }
             throw ObservationError("Could not reach the model endpoint. Check the URL and network.")
         }
         try Task.checkCancellation()

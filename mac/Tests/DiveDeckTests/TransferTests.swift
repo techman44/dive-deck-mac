@@ -33,7 +33,23 @@ private final class MapOnlyStub: URLProtocol {
             let messages = try XCTUnwrap(body["messages"] as? [[String: Any]])
             let input = try XCTUnwrap(messages.last?["content"] as? String)
             let answer: String
-            if request.url?.host == "redirect.invalid" {
+            if request.url?.host == "overdelete.invalid" {
+                let system = try XCTUnwrap(messages.first?["content"] as? String)
+                if system == TaskUpdate.checkRemovals {
+                    XCTAssertFalse(input.contains("removeSteps"))
+                    answer = #"{"removeSteps":[3]}"#
+                } else if system.contains("cancelled IDs [3]") {
+                    answer = #"{"intent":"revise","removeSteps":[3]}"#
+                } else {
+                    answer = #"{"intent":"revise","removeSteps":[3,4]}"#
+                }
+            } else if request.url?.host == "slowcheck.invalid" {
+                let system = try XCTUnwrap(messages.first?["content"] as? String)
+                XCTAssertTrue(input.contains("VERIFIED circle"))
+                XCTAssertTrue(input.contains("intendedSteps"))
+                if !system.contains("Omit the evidence prose") { throw URLError(.timedOut) }
+                answer = #"{"status":"verified","verifiedSteps":[1,2],"missingSteps":[]}"#
+            } else if request.url?.host == "redirect.invalid" {
                 let context = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any])
                 if context["currentRequest"] != nil {
                     answer = #"{"steps":["Show summary","Open Browser","Finish"],"checks":["result","launch","result"],"intent":"act","needsWindow":true,"continuePrevious":false}"#
@@ -51,7 +67,9 @@ private final class MapOnlyStub: URLProtocol {
                     XCTAssertEqual(state["recovering"] as? Bool, true)
                     answer = #"{"intent":"revise","removeSteps":[1]}"#
                 } else if context["typedUpdate"] != nil {
-                    XCTAssertEqual(context["plannedSteps"] as? [String], ["Open Browser", "Finish"])
+                    let steps = try XCTUnwrap(context["plannedSteps"] as? [[String: Any]])
+                    XCTAssertEqual(steps.compactMap { $0["step"] as? Int }, [1, 2])
+                    XCTAssertEqual(steps.compactMap { $0["title"] as? String }, ["Open Browser", "Finish"])
                     XCTAssertTrue((context["activeRequest"] as? String)?.contains("Skip the summary") == true)
                     answer = #"{"intent":"revise","changes":[{"step":1,"title":"Open Notes","check":"launch"}]}"#
                 } else if context["intendedSteps"] != nil {
@@ -86,7 +104,11 @@ private final class MapOnlyStub: URLProtocol {
                     XCTAssertEqual(items[2]["attempts"] as? Int, 1)
                     XCTAssertFalse(input.contains("17°C"))
                     XCTAssertNil(context["controls"])
-                    answer = #"{"intent":"revise","removeSteps":[3,5],"order":[1,2,6,4],"changes":[{"step":6,"title":"Wait 80 milliseconds","check":"result"}]}"#
+                    if messages.first?["content"] as? String == TaskUpdate.checkRemovals {
+                        answer = #"{"removeSteps":[3,5]}"#
+                    } else {
+                        answer = #"{"intent":"revise","removeSteps":[3,5],"order":[1,2,6,4],"changes":[{"step":6,"title":"Wait 80 milliseconds","check":"result"}]}"#
+                    }
                 } else if let steps = context["intendedSteps"] as? [String] {
                     XCTAssertEqual(steps, revised)
                     XCTAssertTrue(input.contains("VERIFIED circle"))
@@ -539,6 +561,34 @@ private final class TransferFixture {
 
 @MainActor
 final class TransferTests: XCTestCase {
+    func testIndependentCheckPreventsDroppingAnUnrelatedLaterStep() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MapOnlyStub.self]
+        let network = URLSession(configuration: config)
+        defer { network.invalidateAndCancel() }
+        let endpoint = try VideoEndpoint(baseURL: "https://overdelete.invalid/v1", model: "test", apiKey: "")
+        let update = try await endpoint.taskUpdate("Skip the map, do the rest", speech: true, partial: true,
+            during: "Read the totals, write a note, open the map, highlight the total and check the note.",
+            steps: ["Read", "Write", "Map", "Highlight", "Check"], currentStep: 3, verified: [1,2], session: network)
+        XCTAssertEqual(update.layout(count: 5, verified: [1,2]), [1,2,4,5])
+    }
+
+    func testTimedOutResultCheckRetriesOnlyTheReview() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MapOnlyStub.self]
+        let network = URLSession(configuration: config)
+        defer { network.invalidateAndCancel() }
+        for fast in [true, false] {
+            var endpoint = try VideoEndpoint(baseURL: "https://slowcheck.invalid/v1", model: "test", apiKey: "", fastPlanning: fast)
+            let retry = expectation(description: "Only the result check is retried")
+            endpoint.onPlanRetry = { _ in retry.fulfill() }
+            let review = try await endpoint.review(goal: "Locate and circle the total", app: "Notes", controls: [],
+                history: ["VERIFIED circle"], recognized: [], image: nil, session: network, steps: ["Locate", "Circle"])
+            XCTAssertEqual(review, TaskReview(status: .verified, verified: [1,2]))
+            await fulfillment(of: [retry], timeout: 1)
+        }
+    }
+
     func testCorrectionDuringUnacknowledgedClickThenAnotherDuringStalledInterpretation() async throws {
         let fixture = TransferFixture()
         fixture.active = "TextEdit"
