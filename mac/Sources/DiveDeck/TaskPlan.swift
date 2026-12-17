@@ -21,6 +21,24 @@ struct TaskPlan: Codable, Equatable {
     var useWindowBehind: Bool? = nil
     static let maximumMilestones = 12
 
+    mutating func apply(_ progress: TaskProgress) {
+        let old = Set(checks ?? [])
+        let kinds = progress.checklist.items.map(\.check)
+        steps = progress.steps
+        checks = kinds.map(\.rawValue)
+        // Some older plans have no typed checks. Preserve their explicit
+        // requirements until a matching typed obligation is actually removed.
+        if kinds.contains(.highlight) || old.contains("highlight") {
+            needsOverlay = kinds.contains(.highlight)
+        }
+        if kinds.contains(.read) && kinds.contains(.write) {
+            transferText = true
+        } else if (old.contains("write") && !kinds.contains(.write)) ||
+                    (old.contains("read") && !kinds.contains(.read)) {
+            transferText = false
+        }
+    }
+
     static func validTitle(_ text: String) -> Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         text.count <= 100 && text.utf8.count <= 400 && text.rangeOfCharacter(from: .controlCharacters) == nil &&
@@ -354,7 +372,7 @@ struct TaskTransfer {
         let application: String
         let role: String
         let readBack: String
-        let step: Int?
+        var step: Int?
         var superseded = false
     }
     private(set) var entries: [Entry] = []
@@ -414,6 +432,23 @@ struct TaskTransfer {
             entries[index].superseded = true
         }
         revisitedFrom = nil
+    }
+
+    mutating func apply(_ edit: TaskProgress.Revision) {
+        revisitedFrom = nil
+        for step in edit.invalidated {
+            invalidateReading(step: step)
+            redirectWrite(step: step)
+        }
+        for i in readings.indices {
+            readings[i].step = readings[i].step.flatMap { edit.numbers[$0] }
+        }
+        for i in entries.indices {
+            guard let old = entries[i].step else { continue }
+            entries[i].step = edit.numbers[old]
+        }
+        // Zero is the existing conservative guard for an unassigned document.
+        createdForStep = createdForStep.mapValues { ids in Set(ids.map { edit.numbers[$0] ?? 0 }) }
     }
 
     mutating func leaving(_ map: ControlMap, on step: MacStep, recognized: [String], forStep: Int? = nil) {
@@ -540,6 +575,9 @@ struct ControlPresses {
             limitSteps[target] = nil
         }
     }
+    mutating func remap(_ numbers: [Int: Int]) {
+        limitSteps = limitSteps.compactMapValues { numbers[$0] }
+    }
     mutating func record(_ target: Target) { totals[target, default: 0] += 1 }
 
     func annotated(_ controls: [ControlInfo], pid: pid_t, dialog: TaskDialog? = nil) -> [ControlInfo] {
@@ -625,6 +663,12 @@ struct TaskFeedback {
     // Only local fingerprints survive between observations. A changed UI is
     // evidence to inspect, not verification that a particular effect occurred.
     var attempts: [String] = []
+    struct Receipt: Encodable {
+        let action: String
+        var step: Int?
+        let verified: Bool
+    }
+    private(set) var receipts: [Receipt] = []
     var failures = 0
     var presses = ControlPresses()
     private(set) var completedSteps = 0
@@ -688,8 +732,24 @@ struct TaskFeedback {
         uncertainChecks = 0
         waits = 0
         presses.revise(steps)
+        attempts = Array(attempts.filter { !$0.hasPrefix("FAILED") }.suffix(Self.maximumSteps))
+        // A new route gets a fresh retry budget. Keep the baseline, prior
+        // deliveries and last input to guard against accidental duplicates.
+        completedSteps = 0
+        if let last = lastAction, ["view", "inspectMenu", "wait", "openApp"].contains(last.action) {
+            lastAction = nil
+        }
         // Keep the original baseline and delivery history. Moving to another
         // application resets the initial labels on the next observation.
+    }
+
+    mutating func apply(_ edit: TaskProgress.Revision) {
+        redirected(steps: Array(edit.invalidated))
+        presses.remap(edit.numbers)
+        if let old = lastAction?.milestone { lastAction?.milestone = edit.numbers[old] }
+        for i in receipts.indices {
+            receipts[i].step = receipts[i].step.flatMap { edit.numbers[$0] }
+        }
     }
 
     /// Carry forward successful deliveries and the baseline for a relative
@@ -697,6 +757,7 @@ struct TaskFeedback {
     func resuming() -> Self {
         var result = Self()
         result.presses = presses
+        result.receipts = receipts
         result.attempts = Array(attempts.filter { !$0.hasPrefix("FAILED") }.suffix(12))
         result.hasActed = hasActed
         result.observedPID = observedPID
@@ -706,6 +767,8 @@ struct TaskFeedback {
     }
 
     mutating func record(_ description: String, action: String, verified: Bool) {
+        receipts.append(Receipt(action: action, step: lastAction?.milestone, verified: verified))
+        if receipts.count > Self.maximumSteps { receipts.removeFirst() }
         completedSteps += 1
         if action != "wait" { waits = 0 }
         if verified { uncertainChecks = 0 }

@@ -198,6 +198,21 @@ final class CommandCenter: NSObject, ObservableObject {
     private var previousApp: NSRunningApplication?
     private var activeTarget: pid_t?
     private var operation: Task<Void, Never>?
+    // Only abandon work that cannot have delivered a desktop input. In-flight
+    // writes and their readbacks finish at the existing action boundary.
+    private var restartableRead: Goal?
+
+    private func reading<T>(_ snapshot: Goal, _ work: () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        restartableRead = snapshot
+        defer {
+            // An abandoned operation must never disarm the replacement.
+            if !Task.isCancelled { restartableRead = nil }
+        }
+        let value = try await work()
+        try Task.checkCancellation()
+        return value
+    }
 
     #if DEBUG
     func waitForCommand() async {
@@ -275,6 +290,7 @@ final class CommandCenter: NSObject, ObservableObject {
         screenshot = nil
         progress = nil
         goal = nil
+        restartableRead = nil
         operation?.cancel()
         operation = nil
         activeTarget = nil
@@ -310,6 +326,13 @@ final class CommandCenter: NSObject, ObservableObject {
             log.record(source == .voice ? .voice : .decision,
                        source == .voice ? "Heard during task" : "Typed during task", text, trace: phrase.trace,
                        context: trace.map { ["Active task #\($0)"] } ?? [])
+            if let snapshot = restartableRead {
+                restartableRead = nil
+                operation?.cancel()
+                goal = snapshot
+                event(.decision, "Interrupted pending work", "Checking update #\(phrase.trace) before any further action.")
+                advance(snapshot)
+            }
             return
         }
         resetCommand("Replaced by a new command", replacing: true)
@@ -544,6 +567,54 @@ final class CommandCenter: NSObject, ObservableObject {
         var revising: DraftRevision?
         var delay: RequestedDelay?
         var displayedLabel: (step: Int, pid: pid_t, window: AXUIElement?)?
+        var failureBeforeUpdate: String?
+
+        mutating func apply(_ edit: TaskProgress.Revision, update: TaskUpdate,
+                            progress: TaskProgress) throws {
+            let map = edit.numbers
+            // A draft is editable only while it is the exact field and text
+            // we wrote. Reordering carries that receipt, changing target drops it.
+            let rewrite = update.rewriteStep ?? 0
+            let previousRevision = revising?.step
+            var kept = [Int: DraftRevision]()
+            for (old, var draft) in drafts {
+                guard let number = map[old], !edit.invalidated.contains(old) || old == rewrite else { continue }
+                draft.step = number
+                kept[number] = draft
+            }
+            drafts = kept
+            if rewrite > 0 {
+                guard let number = map[rewrite], let draft = drafts[number] else { throw DraftRevision.changed }
+                revising = draft
+            } else {
+                revising = update.useWindowBehind == true ? nil : previousRevision.flatMap { map[$0] }.flatMap { drafts[$0] }
+            }
+            if let pending = delay {
+                // A change to the prerequisites restarts the interval. A
+                // change after it keeps the original monotonic deadline.
+                if !(1...pending.step).allSatisfy({ map[$0] == $0 && !edit.invalidated.contains($0) }) {
+                    delay = nil
+                }
+            }
+            if update.useWindowBehind == true {
+                redirectSteps = edit.affected.isEmpty ? [progress.index + 1] : Set(edit.affected)
+            } else {
+                redirectSteps = Set(redirectSteps.subtracting(edit.invalidated).compactMap { map[$0] })
+            }
+            transfer.apply(edit)
+            feedback.apply(edit)
+            failureBeforeUpdate = nil
+            navigation = TaskNavigation()
+            if progress.checklist.items.contains(where: { $0.check == .highlight }) {
+                hasMarked = !progress.checklist.items.contains { $0.check == .highlight && $0.state != .verified }
+            }
+            rejectedButton = nil
+            displayedLabel = nil
+            vision = nil
+            expandedMenu = nil
+            lastReviewedRegion = nil
+            unavailableView = nil
+        }
     }
 
     private struct Proposal {
@@ -591,8 +662,8 @@ final class CommandCenter: NSObject, ObservableObject {
 
     private var inputPending: Bool { editingUpdate || !incoming.isEmpty || speechInProgress() }
 
-    /// Called only at action boundaries. Never cancel an in-flight write and
-    /// assume it failed. Discard unused proposals, then inspect a fresh window.
+    /// Work from the last safe observation or the receipt of the action
+    /// already dispatched. Discard unused proposals and inspect a fresh window.
     private func handleUpdates(during task: inout Goal, network: URLSession) async throws -> Bool {
         while inputPending {
             try Task.checkCancellation()
@@ -602,15 +673,25 @@ final class CommandCenter: NSObject, ObservableObject {
                 try await Task.sleep(for: .milliseconds(60))
                 continue
             }
-            result = "Checking your update…"
+            result = "Revising the remaining steps…"
             let update: TaskUpdate
             guard var current = progress, var outline = task.outline else { return false }
             do {
                 let verified = current.checklist.items.filter { $0.state == .verified }.map(\.step)
-                update = try await task.endpoint.taskUpdate(phrase.words, speech: phrase.source == .voice,
-                    partial: phrase.partial, during: task.request, steps: current.steps,
-                    currentStep: current.index + 1, verified: verified,
-                    editableDraftSteps: task.drafts.keys.sorted(), session: network)
+                let state = TaskUpdate.Progress(current, feedback: task.feedback, delay: task.delay, queued: followUps.count)
+                // If another phrase interrupted this interpretation, give
+                // the model the newer context without consuming it out of order.
+                let following = incoming.dropFirst().prefix(4).compactMap { input -> String? in
+                    if input.source == .voice && TaskPlan.isReportedSpeech(input.words) { return nil }
+                    return String(input.words.prefix(512))
+                }
+                update = try await reading(task) {
+                    try await task.endpoint.taskUpdate(phrase.words, speech: phrase.source == .voice,
+                        partial: phrase.partial, during: task.request, steps: current.steps,
+                        currentStep: current.index + 1, verified: verified,
+                        editableDraftSteps: task.drafts.keys.sorted(), progress: state,
+                        followingUpdates: following, session: network)
+                }
             } catch {
                 try Task.checkCancellation()
                 guard incoming.first?.trace == phrase.trace else { continue }
@@ -652,53 +733,27 @@ final class CommandCenter: NSObject, ObservableObject {
                       submitted: phrase.submitted, speech: phrase.speech)
                 return true
             case .revise:
-                var affected = current.revise(update)
-                if let delay = task.delay, affected.contains(where: { $0 <= delay.step }) {
-                    task.delay = nil
-                }
-                if let number = update.rewriteStep, number > 0 {
-                    guard let draft = task.drafts[number], affected.contains(number) else { throw DraftRevision.changed }
-                    task.revising = draft
-                    // A marker on the old text no longer verifies the requested
-                    // highlight. Reapply it to the new wording after readback.
-                    for item in current.checklist.items where item.step > number && item.check == .highlight
-                        && !affected.contains(item.step) {
-                        current.checklist.reopen(item.step)
-                        affected.append(item.step)
-                    }
-                } else if update.useWindowBehind == true || task.revising.map({ affected.contains($0.step) }) == true {
-                    task.revising = nil
-                }
+                let before = current.lines
+                guard let edit = current.reconcile(update) else { throw CommandProblem("The checklist changed. Please retry the update.") }
+                let affected = edit.affected.isEmpty ? [current.index + 1] : edit.affected
                 let ids = affected.map(String.init).joined(separator: ", ")
-                let correction = "\nUser correction for step \(ids) (overrides only conflicting details, finish remaining steps):\n" + phrase.words
+                let removed = (update.removeSteps ?? []).sorted().map(String.init).joined(separator: ", ")
+                let correction = (edit.structural ?
+                    "\nUser correction (previous numbering, cancelled IDs [\(removed)]. Follow the revised plan in its new order):\n" :
+                    "\nUser correction for step \(ids) (overrides only conflicting details, finish remaining steps):\n") + phrase.words
                 guard task.request.utf8.count + correction.utf8.count <= 65_536 else {
                     // Never silently discard a correction or run the uncorrected action.
                     incoming.insert(phrase, at: 0)
                     pendingInputCount = incoming.count + followUps.count
                     throw CommandProblem("This task has reached its context limit. The update is on hold. Start a shorter request.")
                 }
+                try task.apply(edit, update: update, progress: current)
                 task.request += correction
                 task.record?.inputs.append(.init(phrase.words, voice: phrase.source == .voice, partial: phrase.partial,
                                                   time: phrase.submitted, speech: phrase.speech, steps: affected, keys: secretValues))
-                outline.steps = current.steps
+                outline.apply(current)
                 task.outline = outline
                 if phrase.source == .voice { heardRequest = phrase.words }
-                if update.useWindowBehind == true { task.redirectSteps = Set(affected) }
-                else if !task.redirectSteps.isDisjoint(with: affected) { task.redirectSteps.removeAll() }
-                for item in current.checklist.items where affected.contains(item.step) {
-                    if item.check == .read { task.transfer.invalidateReading(step: item.step) }
-                    if item.check == .write || task.drafts[item.step] != nil {
-                        task.transfer.redirectWrite(step: item.step)
-                    }
-                    if item.check == .highlight { task.hasMarked = false }
-                }
-                task.feedback.redirected(steps: affected)
-                task.rejectedButton = nil
-                task.displayedLabel = nil
-                task.vision = nil
-                task.expandedMenu = nil
-                task.lastReviewedRegion = nil
-                task.unavailableView = nil
                 circle.hide()
                 circle.pointer.hide()
                 progress = current
@@ -706,20 +761,22 @@ final class CommandCenter: NSObject, ObservableObject {
                 checkpoint(task)
                 log.record(.input, phrase.source.rawValue, phrase.words, trace: phrase.trace,
                            context: trace.map { ["Updated task #\($0) · Step \(ids)"] } ?? [])
-                event(.decision, "Task redirected", "Step \(ids) updated by #\(phrase.trace). Keeping the remaining steps.",
-                      context: current.lines)
+                result = "Plan updated · " + current.checklist.summary
+                event(.decision, "Task redirected", "Update #\(phrase.trace) · \(current.checklist.summary) · \(current.caption)",
+                      context: ["Before"] + before + ["Revised plan"] + current.lines)
             }
         }
         return false
     }
 
     private func advance(_ current: Goal) {
-        result = "Planning the task…"
+        result = current.outline == nil ? "Planning the task…" : "Revising the remaining steps…"
         operation = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
             let network = plannerSession()
             defer { network.invalidateAndCancel() }
             var task = current
+            var interpretingUpdate = false
             do {
                 guard let session = modelSession, session.baseURL == task.destination, mode == .act else {
                     throw CommandProblem("Connection or mode changed. Ask again.")
@@ -733,9 +790,10 @@ final class CommandCenter: NSObject, ObservableObject {
                                                        interruptedID: interrupted?.id) {
                         proposedPlan = retry
                     } else {
-                        proposedPlan = try await task.endpoint.outline(goal: task.request, recent: task.recent, session: network,
-                                                                       speech: commandSource == .voice,
-                                                                       partialSpeech: task.partialSpeech)
+                        proposedPlan = try await reading(task) {
+                            try await task.endpoint.outline(goal: task.request, recent: task.recent, session: network,
+                                                            speech: self.commandSource == .voice, partialSpeech: task.partialSpeech)
+                        }
                         // Screen out background chatter before retrieving or
                         // sending older work. A direct retry already has the
                         // full interrupted goal and never needs a history search.
@@ -761,7 +819,7 @@ final class CommandCenter: NSObject, ObservableObject {
                                     task.endpoint.olderTasks = recalled
                                     event(.decision, "Recalled earlier tasks", "\(recalled.count) related task(s) from this connection.")
                                     let refined = try await task.endpoint.outline(goal: task.request, recent: task.recent,
-                                        session: network, speech: commandSource == .voice, partialSpeech: task.partialSpeech)
+                                        session: network, speech: self.commandSource == .voice, partialSpeech: task.partialSpeech)
                                     try Task.checkCancellation()
                                     proposedPlan = proposedPlan.interpretingHistory(refined)
                                 }
@@ -850,12 +908,15 @@ final class CommandCenter: NSObject, ObservableObject {
                 while true {
                     try Task.checkCancellation()
                     if inputPending {
+                        interpretingUpdate = true
                         if try await handleUpdates(during: &task, network: network) { return }
+                        interpretingUpdate = false
                         guidance = ""
                         routedAttempt = nil
                         continue
                     }
                     try Task.checkCancellation()
+                    if let failure = task.failureBeforeUpdate { throw CommandProblem(failure) }
                     guard task.feedback.completedSteps < TaskFeedback.maximumSteps else {
                         throw CommandProblem("Reached \(TaskFeedback.maximumSteps) steps. Ask to continue from the current state.")
                     }
@@ -900,7 +961,7 @@ final class CommandCenter: NSObject, ObservableObject {
                     }
                     progress?.recovering = task.feedback.needsReasoning
                     goal = task
-                    var map = try await observe(task.app, expandedMenu: task.expandedMenu)
+                    var map = try await reading(task) { try await self.observe(task.app, expandedMenu: task.expandedMenu) }
                     try Task.checkCancellation()
                     if inputPending { continue }
                     if let draft = task.revising {
@@ -929,7 +990,7 @@ final class CommandCenter: NSObject, ObservableObject {
                     var image: Data?
                     if let vision = task.vision {
                         do {
-                            image = try await vision.snapshot(map)
+                            image = try await reading(task) { try await vision.snapshot(map) }
                         } catch {
                             try Task.checkCancellation()
                             try useControlsAfterSnapshotFailure(error, map: map, task: &task)
@@ -939,7 +1000,7 @@ final class CommandCenter: NSObject, ObservableObject {
                     var recognized: [String] = []
                     if let image {
                         result = "Recognizing text in \(map.name)…"
-                        recognized = (try? await WindowText.recognize(image)) ?? []
+                        recognized = (try? await reading(task) { try await WindowText.recognize(image) }) ?? []
                         try Task.checkCancellation()
                         event(.model, "Task window snapshot", "\(map.name) · \(recognized.count) text regions")
                     }
@@ -975,7 +1036,7 @@ final class CommandCenter: NSObject, ObservableObject {
                         let start = ProcessInfo.processInfo.systemUptime
                         let route: RecoveryRoute?
                         do {
-                            route = try await task.endpoint.recoveryRoute(evidence, session: network)
+                            route = try await reading(task) { try await task.endpoint.recoveryRoute(evidence, session: network) }
                         } catch {
                             try Task.checkCancellation()
                             route = nil
@@ -988,7 +1049,7 @@ final class CommandCenter: NSObject, ObservableObject {
                                   "\(task.endpoint.decisionModel ?? "") · \(evidence.issue.rawValue) · \(ms) ms")
                             guidance = " " + route.guidance
                             if route == .wait {
-                                try await Task.sleep(for: .milliseconds(600))
+                                try await reading(task) { try await Task.sleep(for: .milliseconds(600)) }
                                 continue
                             }
                             if route == .replan { task.feedback.needsReasoning = true }
@@ -1016,16 +1077,18 @@ final class CommandCenter: NSObject, ObservableObject {
                     let started = ProcessInfo.processInfo.systemUptime
                     if inputPending { continue }
                     do {
-                        step = try await task.endpoint.plan(goal: task.request, app: map.name, controls: available,
-                            limited: map.limited, history: task.feedback.attempts, session: network, snapshot: image,
-                            outline: task.outline, recent: task.recent, recognized: recognized,
-                            observation: task.feedback.observation + task.feedback.displaySummary + guidance,
-                            reasoning: reason, hasActed: task.feedback.hasActed,
-                            dialog: map.dialog, spokenReply: commandSource == .voice && wantsSpokenReply(),
-                            allowView: task.unavailableView == nil && !map.hasProtectedFields && map.pid != 0,
-                            transfer: task.transfer, hasMarked: task.hasMarked,
-                            checklist: task.outline?.requiresAction == true ? progress?.checklist : nil,
-                            revision: map.revision?.target)
+                        step = try await reading(task) {
+                            try await task.endpoint.plan(goal: task.request, app: map.name, controls: available,
+                                limited: map.limited, history: task.feedback.attempts, session: network, snapshot: image,
+                                outline: task.outline, recent: task.recent, recognized: recognized,
+                                observation: task.feedback.observation + task.feedback.displaySummary + guidance,
+                                reasoning: reason, hasActed: task.feedback.hasActed,
+                                dialog: map.dialog, spokenReply: self.commandSource == .voice && self.wantsSpokenReply(),
+                                allowView: task.unavailableView == nil && !map.hasProtectedFields && map.pid != 0,
+                                transfer: task.transfer, hasMarked: task.hasMarked,
+                                checklist: task.outline?.requiresAction == true ? self.progress?.checklist : nil,
+                                revision: map.revision?.target)
+                        }
                     } catch let error as CommandProblem {
                         try Task.checkCancellation()
                         try recover(error.localizedDescription, task: &task)
@@ -1139,7 +1202,7 @@ final class CommandCenter: NSObject, ObservableObject {
                                 task.feedback.uncertainChecks += 1
                                 // Give the app time to update. Keep the same goal
                                 // and press counts. Never blindly resend an input.
-                                try await Task.sleep(for: .milliseconds(450 * task.feedback.uncertainChecks))
+                                try await reading(task) { try await Task.sleep(for: .milliseconds(450 * task.feedback.uncertainChecks)) }
                                 try recover("The outcome isn’t visible yet. Recheck the current window against each requested step. Inspect or wait if needed. Do not repeat a write or submission.", task: &task)
                                 continue
                             }
@@ -1151,7 +1214,7 @@ final class CommandCenter: NSObject, ObservableObject {
                         // A prompt can arrive during planning or outcome verification,
                         // even after a locally verified edit. Inspect it before replying.
                         if task.app != nil, task.outline?.requiresAction == true {
-                            let latest = try await observe(task.app, expandedMenu: nil)
+                            let latest = try await reading(task) { try await self.observe(task.app, expandedMenu: nil) }
                             try Task.checkCancellation()
                             if !map.sameDialog(as: latest) {
                                 try recover("The app prompt changed during the result check. Inspect the new controls and finish the original goal.", task: &task)
@@ -1242,6 +1305,17 @@ final class CommandCenter: NSObject, ObservableObject {
                 guard !Task.isCancelled else { return }
                 let message = error.localizedDescription
                 progress?.needsRepair()
+                // A correction may arrive during an atomic input that then
+                // fails. Interpret it before archiving a blocked task. Noise
+                // or an unrelated follow-up cannot override that failure.
+                if !interpretingUpdate, task.outline != nil, !incoming.isEmpty {
+                    task.failureBeforeUpdate = message
+                    progress?.recovering = true
+                    goal = task
+                    event(.decision, "Checking update after failed action", "No automatic retry.")
+                    advance(task)
+                    return
+                }
                 logChecklist("Unfinished checklist")
                 rememberTurn(task, reply: message, outcome: .blocked)
                 goal = nil
@@ -1259,10 +1333,12 @@ final class CommandCenter: NSObject, ObservableObject {
 
     private func reviewCurrent(_ task: Goal, map: ControlMap, recognized: [String],
                                image: Data?, network: URLSession) async throws -> TaskReview {
-        try await task.endpoint.review(goal: task.request, app: map.name, controls: map.planningControls,
-            history: task.feedback.attempts, recognized: recognized, image: image, session: network,
-            previous: task.reference, steps: task.outline?.steps ?? [], startingText: task.feedback.startingLabels,
-            dialog: map.dialog, transfer: task.transfer, checklist: progress?.checklist)
+        try await reading(task) {
+            try await task.endpoint.review(goal: task.request, app: map.name, controls: map.planningControls,
+                history: task.feedback.attempts, recognized: recognized, image: image, session: network,
+                previous: task.reference, steps: task.outline?.steps ?? [], startingText: task.feedback.startingLabels,
+                dialog: map.dialog, transfer: task.transfer, checklist: progress?.checklist)
+        }
     }
 
     /// Keep the microphone and keyboard responsive. Follow-ups don't restart
@@ -1337,8 +1413,10 @@ final class CommandCenter: NSObject, ObservableObject {
             guard count + presses > 1 else { continue }
             let name = target.label.isEmpty ? target.role : target.label
             if task.feedback.presses.limit(target) == nil {
-                let limit = try await task.endpoint.pressLimit(goal: task.request, previous: task.reference,
-                                                               control: name, session: network)
+                let limit = try await reading(task) {
+                    try await task.endpoint.pressLimit(goal: task.request, previous: task.reference,
+                                                       control: name, session: network)
+                }
                 try Task.checkCancellation()
                 task.feedback.presses.setLimit(limit, for: target, step: progress.map { $0.index + 1 })
                 event(.decision, "Checked repeat count", limit > 0 ? "Requested \(limit) · Already pressed \(count)" : "No fixed count")
@@ -1425,7 +1503,9 @@ final class CommandCenter: NSObject, ObservableObject {
                 return
             }
             task.feedback.waits = task.feedback.unchanged ? task.feedback.waits + 1 : 1
-            try await Task.sleep(for: .milliseconds(min(2400, 600 + 400 * task.feedback.waits)))
+            try await reading(task) {
+                try await Task.sleep(for: .milliseconds(min(2400, 600 + 400 * task.feedback.waits)))
+            }
         default:
             guard let original = task.app, !original.isTerminated, original.processIdentifier == proposal.map.pid else {
                 throw CommandProblem("The original target closed. Nothing sent.")
@@ -1435,7 +1515,7 @@ final class CommandCenter: NSObject, ObservableObject {
             if step.action == "view" {
                 // Activation establishes which stacked window the AX map refers to.
                 do {
-                    let window = try await controls.resolveWindow(proposal.map)
+                    let window = try await reading(task) { try await controls.resolveWindow(proposal.map) }
                     try Task.checkCancellation()
                     guard window.matches(proposal.map) else { throw CommandProblem("Window changed. No image sent.") }
                     task.vision = window
@@ -1488,6 +1568,7 @@ final class CommandCenter: NSObject, ObservableObject {
                     // same process without replaying it or finishing a batch.
                     var changed = false
                     for delay in [180, 350, 700] {
+                        if !incoming.isEmpty { break }
                         try await Task.sleep(for: .milliseconds(delay))
                         guard !original.isTerminated, controls.isFocused(original) else { break }
                         let after = try await observe(original, expandedMenu: nil)
@@ -1498,6 +1579,14 @@ final class CommandCenter: NSObject, ObservableObject {
                         }
                     }
                     guard changed else {
+                        // Keep an uncertain delivery on the ledger even when
+                        // the next instruction cancels this milestone.
+                        if let target = task.feedback.presses.target(for: step, in: proposal.map.nodes.map(\.info),
+                                                                   pid: proposal.map.pid, dialog: proposal.map.dialog) {
+                            task.feedback.presses.record(target)
+                        }
+                        task.feedback.record("Delivery unknown. Do not repeat: " + description,
+                                             action: step.action, verified: false)
                         throw CommandProblem(error.localizedDescription + " No visible result was confirmed. I didn’t repeat the action. Check the window, then say “try now”.")
                     }
                     uncertainDelivery = true
@@ -1555,7 +1644,9 @@ final class CommandCenter: NSObject, ObservableObject {
         }
         let delay = ["openApp", "openURL", "shortcut"].contains(step.action) ? 500 : 220
         if !step.action.hasPrefix("circle") && !["view", "wait", "inspectMenu"].contains(step.action) {
-            try await Task.sleep(for: .milliseconds(delay))
+            if !inputPending {
+                try await reading(task) { try await Task.sleep(for: .milliseconds(delay)) }
+            }
         }
     }
 

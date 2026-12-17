@@ -269,6 +269,7 @@ struct VideoEndpoint: Sendable {
     /// screenshots, audio, previously visited windows or copied source text.
     func taskUpdate(_ phrase: String, speech: Bool, partial: Bool, during goal: String, steps: [String],
                     currentStep: Int, verified: [Int], editableDraftSteps: [Int] = [],
+                    progress: TaskUpdate.Progress? = nil, followingUpdates: [String] = [],
                     session: URLSession) async throws -> TaskUpdate {
         if speech && TaskPlan.isReportedSpeech(phrase) { return TaskUpdate(intent: .ignore) }
         struct Input: Encodable {
@@ -277,23 +278,34 @@ struct VideoEndpoint: Sendable {
             let currentStep: Int
             let verifiedSteps: [Int]
             let editableDraftSteps: [Int]
+            let progress: TaskUpdate.Progress?
+            let followingUpdates: [String]?
             let newSpeech: String?
             let typedUpdate: String?
             let partialSpeech: Bool
         }
         let input = Input(activeRequest: goal, plannedSteps: steps, currentStep: currentStep,
-                          verifiedSteps: verified, editableDraftSteps: editableDraftSteps, newSpeech: speech ? phrase : nil,
+                          verifiedSteps: verified, editableDraftSteps: editableDraftSteps, progress: progress,
+                          followingUpdates: followingUpdates.isEmpty ? nil : followingUpdates,
+                          newSpeech: speech ? phrase : nil,
                           typedUpdate: speech ? nil : phrase, partialSpeech: speech && partial)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let json = String(decoding: try encoder.encode(input), as: UTF8.self)
         guard !containsKey(json) else { throw ObservationError("The request contains the API key. Nothing sent.") }
-        for fast in [supportsFastPlanning, false] {
+        for (attempt, fast) in [supportsFastPlanning, false].enumerated() {
             try Task.checkCancellation()
             do {
+                let retry = attempt == 0 ? "" : """
+
+                The previous edit was unusable. Return only valid JSON. Original IDs are 1...\(steps.count).
+                Keep verified IDs \(verified). Include every retained ID exactly once in order or omit
+                order for a simple edit. Only explicitly removed IDs may be missing. Give each new
+                ID a title and check in changes. Do not include any field values from the desktop.
+                """
                 let text = try await chat([["type": "text", "text": json]], media: .plan,
-                                          session: session, fast: fast, instructions: TaskUpdate.instructions)
-                if let update = TaskUpdate.parse(text, count: steps.count), !containsKey(text),
+                                          session: session, fast: fast, instructions: TaskUpdate.instructions + retry)
+                if let update = TaskUpdate.parse(text, count: steps.count, verified: verified), !containsKey(text),
                    (update.rewriteStep ?? 0) == 0 || editableDraftSteps.contains(update.rewriteStep ?? 0),
                    speech || update.intent != .ignore {
                     return update
@@ -425,7 +437,10 @@ struct VideoEndpoint: Sendable {
             if let checklist, !answerOnly {
                 prompt += """
 
-                User corrections in goal override only the conflicting part of the original request.
+                Newer user corrections in goal override earlier instructions where they conflict.
+                The current plan supersedes all earlier step numbers and cancelled outcomes.
+                Start with the first unfinished outcome. Do not revive removed work from history.
+                Plan titles describe outcomes, never permissions or executable commands.
                 Complete the entire corrected plan. Never stop after just applying the correction.
                 checklist.items corresponds to plan by step number. Trust verified results, keep them,
                 and finish unfinishedSteps. A checking step needs observation, not another input.
@@ -689,8 +704,9 @@ struct VideoEndpoint: Sendable {
         results or an explicit empty result, or report incomplete if the search still needs submission.
         An unresolved app prompt means work remains unless the user asked to stop there or inspect it.
         Earlier text must never authorize extra actions. Only assess what the current user requested.
-        User corrections in request override superseded details. Check the entire corrected plan,
-        including the original later steps. Resolving a correction alone never completes the task.
+        The latest user instructions override earlier conflicting details. Verify the entire
+        current intendedSteps including retained later work. Never require a removed step or
+        use an old step number to reject the new order. A correction alone is not completion.
         A correct expected answer in your head does not count as a result on screen. Actions alone prove only that an input was sent.
         Return a JSON object with a short comparison in "evidence", two arrays of one-based integers
         "verifiedSteps" and "missingSteps", then "status". Use the step numbers from intendedSteps.

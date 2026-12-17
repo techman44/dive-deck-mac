@@ -71,6 +71,22 @@ struct TaskChecklist: Codable, Equatable {
     var next: Int? { items.first(where: { $0.state == .blocked })?.step ?? unfinished.first }
     var summary: String { "\(completed) of \(items.count) verified" }
 
+    /// A number can change, but proof must stay with its original outcome.
+    mutating func align(_ order: [Int], edits: [Int: TaskUpdate.Change]) {
+        let old = items
+        items = order.enumerated().map { index, id in
+            let prior = old.indices.contains(id - 1) ? old[id - 1] : nil
+            let check = edits[id]?.check ?? prior?.check ?? .result
+            var item = Item(step: index + 1, check: check)
+            if let prior {
+                item.attempts = prior.attempts
+                item.state = prior.state == .blocked || prior.state == .working ? .pending : prior.state
+                item.proof = prior.proof
+            }
+            return item
+        }
+    }
+
     func lines(_ steps: [String]) -> [String] {
         zip(items, steps).map { item, title in
             "\(item.marker) \(item.step). \(title) · \(item.description)"
@@ -218,24 +234,43 @@ struct TaskProgress: Equatable {
         checklist.block(index + 1)
     }
 
-    /// Keep the order, evidence and titles of every unaffected milestone.
+    /// The old-to-new map is shared by the checklist and all execution receipts.
+    struct Revision {
+        let numbers: [Int: Int]
+        let invalidated: Set<Int>
+        let affected: [Int]
+        let structural: Bool
+    }
+
+    mutating func reconcile(_ update: TaskUpdate) -> Revision? {
+        let verified = checklist.items.filter { $0.state == .verified }.map(\.step)
+        guard let order = update.layout(count: steps.count, verified: verified) else { return nil }
+        let edits = Dictionary(uniqueKeysWithValues: (update.changes ?? []).map { ($0.step, $0) })
+        let numbers = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0 + 1) })
+        let structural = order != Array(1...steps.count)
+        var changed = Set(edits.keys)
+        if !structural && changed.isEmpty { changed.insert(index + 1) }
+        for item in checklist.items {
+            if item.proof == .elapsed, let position = numbers[item.step], position > 1,
+               order[position - 2] != item.step - 1 || changed.contains(item.step - 1) {
+                changed.insert(item.step)
+            }
+            if let draft = update.rewriteStep, draft > 0, item.step > draft, item.check == .highlight {
+                changed.insert(item.step)
+            }
+        }
+        let invalidated = changed.union(update.removeSteps ?? [])
+        let affected = changed.compactMap { numbers[$0] }.sorted()
+        steps = order.map { edits[$0]?.title ?? steps[$0 - 1] }
+        checklist.align(order, edits: edits)
+        for number in affected { checklist.reopen(number) }
+        index = (checklist.next ?? steps.count) - 1
+        recovering = false
+        return Revision(numbers: numbers, invalidated: invalidated, affected: affected, structural: structural)
+    }
+
     @discardableResult
     mutating func revise(_ update: TaskUpdate) -> [Int] {
-        let changes = update.changes ?? []
-        var affected = changes.isEmpty ? [index + 1] : changes.map(\.step).sorted()
-        for change in changes where change.step > 0 && change.step <= steps.count {
-            steps[change.step - 1] = change.title
-        }
-        // A pause measured after the old draft doesn't count as a pause
-        // after its replacement. Unrelated earlier intervals stay verified.
-        for item in checklist.items where item.proof == .elapsed &&
-            affected.contains(item.step - 1) && !affected.contains(item.step) {
-            affected.append(item.step)
-        }
-        affected.sort()
-        for number in affected { checklist.reopen(number) }
-        index = (checklist.next ?? 1) - 1
-        recovering = false
-        return affected
+        reconcile(update)?.affected ?? []
     }
 }
