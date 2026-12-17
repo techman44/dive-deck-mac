@@ -4,9 +4,9 @@
 
 ## Install Dive Deck
 
-On macOS 14 or later, [download the universal DMG](https://github.com/techman44/dive-deck-mac/releases/download/v0.2.0/DiveDeck-0.2.0-universal.dmg) for Apple silicon and Intel. Open it and drag **Dive Deck** to **Applications**. Eject the disk image and open Dive Deck from Applications. You can use this copy without Xcode.
+On macOS 14 or later, [download the universal DMG](https://github.com/techman44/dive-deck-mac/releases/download/v0.3.0/DiveDeck-0.3.0-universal.dmg) for Apple silicon and Intel. Open it and drag **Dive Deck** to **Applications**. Eject the disk image and open Dive Deck from Applications. You can use this copy without Xcode.
 
-To check the download, save `SHA256SUMS.txt` from the [same release](https://github.com/techman44/dive-deck-mac/releases/tag/v0.2.0) in the folder with the DMG. In Terminal, change to that folder and run `shasum -a 256 -c SHA256SUMS.txt`. The DMG should report `OK`.
+To check the download, save `SHA256SUMS.txt` from the [same release](https://github.com/techman44/dive-deck-mac/releases/tag/v0.3.0) in the folder with the DMG. In Terminal, change to that folder and run `shasum -a 256 -c SHA256SUMS.txt`. The DMG should report `OK`.
 
 If you used a development build, quit that copy first. macOS may ask you to grant permissions again when the app’s signing identity changes.
 
@@ -72,6 +72,8 @@ Click the checklist in Live tuning or the step number in the floating panel. A f
 
 In **Act** with **Use model** on, leave the microphone on. Speak normally and pause for about two seconds between requests. You can also click **Finish** to end a phrase. There is no wake phrase. To type an update, press **Control–Space**, enter your correction and press Return. Press Esc to leave the draft and continue without sending it. If the correction field is empty, a spoken correction lets the task continue. If you have already typed something, Dive Deck keeps the text and waits for Return or Esc before its next action.
 
+- To change the plan, try “Skip the upload, check the total first and keep the rest.” A correction can interrupt a slow model request, a screen read or a wait. Dive Deck sends the current checklist, step status, recent action types, retry counts and new instruction to the task model. It checks the proposed changes, keeps evidence for unchanged steps and inspects the current window again. Click **Task redirected** in **Live log** to compare the old and new lists.
+- Use “skip this step” to remove one outcome or “stop” to cancel everything. A click or write that already reached an app cannot be recalled. If the model cannot interpret the edit, Dive Deck pauses before sending more input.
 - If the target is wrong, try “No, use the other window.” When Dive Deck detects new words it can hold the next action, check the correction against the active request and plan again. An action already sent might still finish.
 - If a draft has just appeared, try “Use a sentence instead of a list. Keep the rest the same.” During the same task Dive Deck can revise the text it entered in a blank document. It checks the same app, window, field and exact previous text. If you edited that text, it leaves your version alone. A retry after the task stops needs a fresh target.
 - For a timed pause, say “After writing the note, wait six seconds, then circle the temperature.” Look for a separate wait step in the checklist. Dive Deck measures the interval on your Mac and shows **Time elapsed**. You can change the length or cancel during the countdown. Revising the draft starts a fresh wait after the new text, while a queued follow-up keeps the original timer. The timer supports explicit English durations up to 30 minutes. “Wait for me” pauses the task for your input.

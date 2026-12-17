@@ -4,6 +4,64 @@ import XCTest
 @testable import DiveDeck
 
 final class TaskUpdateTests: XCTestCase {
+    func testStructuralEditKeepsEvidenceAndRenumbersPendingWork() throws {
+        var progress = TaskProgress(steps: ["Read", "Write", "Retry", "Mark", "Review", "Open draft"],
+                                    checks: ["read", "write", "result", "highlight", "result", "launch"])
+        progress.checklist.confirm(1, with: .source)
+        progress.checklist.confirm(2, with: .textReadBack)
+        progress.begin(3)
+        progress.needsRepair()
+        let update = try XCTUnwrap(TaskUpdate.parse(
+            #"{"intent":"revise","removeSteps":[3,4],"changes":[{"step":7,"title":"Open other document","check":"launch"}],"order":[1,2,7,6,5]}"#,
+            count: 6, verified: [1, 2]))
+        let edit = try XCTUnwrap(progress.reconcile(update))
+        XCTAssertEqual(progress.steps, ["Read", "Write", "Open other document", "Open draft", "Review"])
+        XCTAssertEqual(progress.checklist.items.map(\.check), [.read, .write, .launch, .launch, .result])
+        XCTAssertEqual(progress.checklist.items.map(\.proof), [.source, .textReadBack, nil, nil, nil])
+        XCTAssertEqual(progress.index, 2)
+        XCTAssertEqual(edit.numbers[6], 4)
+        XCTAssertNil(edit.numbers[3])
+        var outline = TaskPlan(intent: .act, steps: [], needsWindow: true, continuePrevious: false,
+                               needsOverlay: true, transferText: true, checks: ["read", "write", "result", "highlight", "result", "launch"])
+        outline.apply(progress)
+        XCTAssertEqual(outline.needsOverlay, false)
+        XCTAssertEqual(outline.transferText, true)
+        XCTAssertEqual(outline.steps, progress.steps)
+    }
+
+    func testSkipAndReorderAreNotImplicitRetriesOfTheCurrentStep() throws {
+        var progress = TaskProgress(steps: ["Open", "Wait", "Draft", "Check"])
+        progress.checklist.confirm(1, with: .outcome)
+        progress.begin(2)
+        let skip = try XCTUnwrap(TaskUpdate.parse(#"{"intent":"revise","removeSteps":[2]}"#, count: 4))
+        XCTAssertTrue(try XCTUnwrap(progress.reconcile(skip)).affected.isEmpty)
+        XCTAssertEqual(progress.title, "Draft")
+        progress.begin(2)
+        let move = try XCTUnwrap(TaskUpdate.parse(#"{"intent":"revise","order":[1,3,2]}"#, count: 3))
+        XCTAssertNotNil(progress.reconcile(move))
+        XCTAssertEqual(progress.title, "Check")
+        XCTAssertEqual(progress.checklist.items[2].attempts, 1)
+        XCTAssertEqual(progress.checklist.items.first?.proof, .outcome)
+    }
+
+    func testStructuralUpdateRequiresExplicitCompleteAndConsistentIDs() {
+        for invalid in [
+            #"{"intent":"revise","order":[1,3]}"#,
+            #"{"intent":"revise","order":[1,2,2,3]}"#,
+            #"{"intent":"revise","removeSteps":[1]}"#,
+            #"{"intent":"revise","removeSteps":[3,3]}"#,
+            #"{"intent":"revise","removeSteps":[3],"changes":[{"step":3,"title":"Conflicting change"}]}"#,
+            #"{"intent":"revise","order":[1,2,3,4],"changes":[{"step":4,"title":"Missing type"}]}"#,
+            #"{"intent":"revise","order":[1,2,3,7],"changes":[{"step":7,"title":"Gap","check":"write"}]}"#,
+            #"{"intent":"queue","removeSteps":[2]}"#,
+            #"{"intent":"stop","order":[1,2,3]}"#,
+            #"{"intent":"revise","changes":[{"step":2,"title":"Invalid type","check":"click"}]}"#
+        ] { XCTAssertNil(TaskUpdate.parse(invalid, count: 3, verified: [1]), invalid) }
+        let tooMany = TaskUpdate(intent: .revise, changes: [.init(step: 13, title: "Extra", check: .result)],
+                                 order: Array(1...13))
+        XCTAssertNil(tooMany.layout(count: 12))
+    }
+
     func testDirectRetryOnlyBindsAnUnqualifiedRequestToTheLatestInterruptedTurn() {
         var previous = TaskTurn(request: "Open the report and wait for me.", reply: "Blocked",
                                 app: "Editor", actions: [], id: 2, outcome: .blocked, steps: ["Open the report"],
@@ -191,6 +249,18 @@ final class TaskUpdateTests: XCTestCase {
         XCTAssertTrue(transfer.pendingWrites(checks))
         XCTAssertTrue(transfer.alreadyWritten(second, in: map.name, checklist: checks))
         XCTAssertEqual(transfer.entries.filter(\.superseded).count, 1)
+        var progress = TaskProgress(steps: ["Write body", "Write copy"], resuming: checks)
+        let insert = TaskUpdate(intent: .revise, changes: [.init(step: 3, title: "Review", check: .result)],
+                                order: [3, 1, 2])
+        let edit = try XCTUnwrap(progress.reconcile(insert))
+        transfer.createdDocument(in: map.name, step: 1)
+        transfer.apply(edit)
+        XCTAssertEqual(transfer.entries.map(\.step), [2, 3])
+        XCTAssertEqual(transfer.entries.map(\.superseded), [false, true])
+        XCTAssertEqual(progress.checklist.items[1].proof, .textReadBack)
+        XCTAssertTrue(transfer.alreadyWritten(second, in: map.name, checklist: progress.checklist))
+        XCTAssertTrue(transfer.alreadyWritten(MacStep(action: "shortcut", id: nil, value: "cmd+n", milestone: 2),
+                                              in: map.name, checklist: progress.checklist))
     }
 }
 #endif

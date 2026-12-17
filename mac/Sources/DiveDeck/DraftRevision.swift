@@ -9,7 +9,7 @@ struct DraftRevision {
         let step: Int
     }
 
-    let step: Int
+    var step: Int
     let originalText: String
     private let pid: pid_t
     private let window: AXUIElement
